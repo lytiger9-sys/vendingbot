@@ -6,7 +6,19 @@ import {
   SeparatorBuilder,
   TextDisplayBuilder,
 } from 'discord.js';
+import { createHash } from 'node:crypto';
 import { prisma } from '../index.js';
+
+const COMMANDS_HASH_SETTING = 'DISCORD_COMMANDS_HASH';
+
+function getCommandHash(commandData) {
+  const normalizedCommands = [...commandData]
+    .sort((left, right) => left.name.localeCompare(right.name));
+
+  return createHash('sha256')
+    .update(JSON.stringify(normalizedCommands))
+    .digest('hex');
+}
 
 export default {
   name: Events.ClientReady,
@@ -16,19 +28,36 @@ export default {
     console.log(`Serving ${client.guilds.cache.size} servers`);
 
     try {
-      const commandData = client.slashCommands.map(cmd => cmd.data.toJSON());
+      const commandData = client.slashCommands
+        .map(cmd => cmd.data.toJSON())
+        .sort((left, right) => left.name.localeCompare(right.name));
 
       if (commandData.length === 0) {
         console.log('No slash commands to register.');
         return;
       }
 
-      await client.rest.put(
-        Routes.applicationCommands(process.env.CLIENT_ID),
-        { body: commandData }
-      );
+      const commandHash = getCommandHash(commandData);
+      const previousCommandHash = await prisma.systemSetting.findUnique({
+        where: { key: COMMANDS_HASH_SETTING },
+      });
 
-      console.log(`Registered ${commandData.length} slash commands to Discord.`);
+      if (previousCommandHash?.value === commandHash) {
+        console.log(`Slash commands unchanged; skipped Discord registration (${commandData.length} command(s)).`);
+      } else {
+        await client.rest.put(
+          Routes.applicationCommands(process.env.CLIENT_ID),
+          { body: commandData }
+        );
+
+        await prisma.systemSetting.upsert({
+          where: { key: COMMANDS_HASH_SETTING },
+          update: { value: commandHash },
+          create: { key: COMMANDS_HASH_SETTING, value: commandHash },
+        });
+
+        console.log(`Registered ${commandData.length} slash commands to Discord.`);
+      }
 
       try {
         const devUserId = process.env.DEV_USER_ID;
