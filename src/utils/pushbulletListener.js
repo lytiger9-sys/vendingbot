@@ -59,7 +59,8 @@ async function handleMirrorPush(push) {
   await enqueueAutoCharge(
     {
       ...push,
-      content
+      content,
+      receivedAt: Date.now(),
     },
     currentDependencies || {}
   );

@@ -99,9 +99,27 @@ function sendAutoChargeDm(payment) {
 }
 
 let autoChargeQueue = Promise.resolve();
+let autoChargeNotificationQueue = Promise.resolve();
 
-// 서로 다른 Pushbullet 이벤트도 Discord 로그·DM·원본 응답 수정을
-// 동시에 실행하지 않도록 프로세스 안에서 한 건씩 처리한다.
+function enqueueAutoChargeNotification(payment, deps) {
+  const task = autoChargeNotificationQueue.then(async () => {
+    try {
+      await upsertChargeLog(deps.client, deps.prisma, payment);
+      await sendAutoChargeDm(payment);
+      await markDepositReplyCompleted(payment, deps.client);
+    } catch (error) {
+      console.error(`[auto-charge] post-completion notification failed for payment ${payment.id}:`, error);
+    }
+  });
+
+  // Discord REST가 레이트리밋 대기로 길어져도 이후 매칭 큐가 멈추지 않게,
+  // 알림 큐의 실패는 이 큐 안에서 소비합니다.
+  autoChargeNotificationQueue = task.catch(() => undefined);
+  return task;
+}
+
+// 서로 다른 Pushbullet 이벤트의 DB 매칭·잔액 반영만 한 건씩 처리한다.
+// Discord 알림은 별도 큐로 보내므로 레이트리밋 대기가 이 큐를 막지 않는다.
 export function enqueueAutoCharge(data, deps = {}) {
   const task = autoChargeQueue.then(() => processPayment(data, deps));
   autoChargeQueue = task.catch(() => undefined);
@@ -118,6 +136,10 @@ export async function processPayment(data, deps = {}) {
 
   const content = String(data?.content ?? data?.text ?? '');
   const amount = extractDepositAmount(content);
+
+  if (Number.isFinite(data?.receivedAt)) {
+    console.log(`[auto-charge] processing notification after ${Date.now() - data.receivedAt}ms`);
+  }
 
   if (amount === null) {
     console.log('[auto-charge] no amount found in webhook payload');
@@ -183,9 +205,9 @@ export async function processPayment(data, deps = {}) {
         `[auto-charge] completed: ${completedPayment.senderName} (+${formatAmount(completedPayment.points)}P)`
       );
 
-      await upsertChargeLog(client, prisma, completedPayment);
-      await sendAutoChargeDm(completedPayment);
-      await markDepositReplyCompleted(completedPayment, client);
+      // 잔액 반영은 이미 트랜잭션으로 완료되었습니다. Discord API 요청은
+      // 별도 직렬 큐에서 처리해 429 대기가 다음 입금 매칭을 막지 않게 합니다.
+      void enqueueAutoChargeNotification(completedPayment, { prisma, client });
 
       return completedPayment;
     } catch (error) {
