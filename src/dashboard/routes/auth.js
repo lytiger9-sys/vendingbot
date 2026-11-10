@@ -8,8 +8,6 @@ let oauthBlockedUntil = 0;
 const oauthRequestCooldown = new Map();
 const oauthCallbackCooldown = new Map();
 const OAUTH_REQUEST_COOLDOWN_MS = 15_000;
-const OAUTH_GLOBAL_GATE_MS = 30_000;
-const OAUTH_GATE_SETTING = 'OAUTH_GLOBAL_GATE_UNTIL';
 const OAUTH_BLOCK_SETTING = 'OAUTH_GLOBAL_BLOCK_UNTIL';
 
 async function readOAuthTimestamp(key) {
@@ -24,44 +22,6 @@ async function writeOAuthTimestamp(key, timestamp) {
     update: { value: String(timestamp) },
     create: { key, value: String(timestamp) },
   });
-}
-
-async function tryAcquireGlobalOAuthGate() {
-  const now = Date.now();
-  const nextUntil = now + OAUTH_GLOBAL_GATE_MS;
-
-  // Compare-and-set prevents separate Render instances from passing the gate together.
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const current = await prisma.systemSetting.findUnique({
-      where: { key: OAUTH_GATE_SETTING },
-    });
-
-    if (!current) {
-      try {
-        await prisma.systemSetting.create({
-          data: { key: OAUTH_GATE_SETTING, value: String(nextUntil) },
-        });
-        return 0;
-      } catch (error) {
-        if (error?.code !== 'P2002') throw error;
-        continue;
-      }
-    }
-
-    const currentUntil = Number(current.value || 0);
-    if (Number.isFinite(currentUntil) && currentUntil > now) {
-      return Math.ceil((currentUntil - now) / 1000);
-    }
-
-    const result = await prisma.systemSetting.updateMany({
-      where: { key: OAUTH_GATE_SETTING, value: current.value },
-      data: { value: String(nextUntil) },
-    });
-
-    if (result.count === 1) return 0;
-  }
-
-  return OAUTH_GLOBAL_GATE_MS / 1000;
 }
 
 async function getDistributedOAuthBlockSeconds() {
@@ -103,6 +63,17 @@ function getRetryAfterSeconds(error) {
   return Number.isFinite(Number(retryAfter)) ? Math.ceil(Number(retryAfter)) : 300;
 }
 
+function sendOAuthRateLimit(res, req, reason, retryAfterSeconds, message) {
+  console.warn('[oauth rate limit]', {
+    path: req.originalUrl,
+    client: getClientKey(req),
+    reason,
+    retryAfterSeconds,
+  });
+  res.set('Retry-After', String(retryAfterSeconds));
+  return res.status(429).send(message);
+}
+
 router.get('/csrf', isAuthenticated, (req, res) => {
   res.json({ csrfToken: req.csrfToken() });
 });
@@ -112,27 +83,21 @@ router.get('/discord', async (req, res, next) => {
 
   const cooldownSeconds = isOnOAuthCooldown(req);
   if (cooldownSeconds > 0) {
-    res.set('Retry-After', String(cooldownSeconds));
-    return res.status(429).send(`로그인 요청이 이미 진행 중입니다. ${cooldownSeconds}초 후 다시 시도해주세요.`);
+    return sendOAuthRateLimit(res, req, 'same_client_login_cooldown', cooldownSeconds,
+      `로그인 요청이 이미 진행 중입니다. ${cooldownSeconds}초 후 다시 시도해주세요.`);
   }
 
   if (Date.now() < oauthBlockedUntil) {
     const retryAfter = Math.ceil((oauthBlockedUntil - Date.now()) / 1000);
-    res.set('Retry-After', String(retryAfter));
-    return res.status(429).send(`Discord 로그인 요청이 일시적으로 제한되었습니다. ${retryAfter}초 후 다시 시도해주세요.`);
+    return sendOAuthRateLimit(res, req, 'local_discord_block', retryAfter,
+      `Discord 로그인 요청이 일시적으로 제한되었습니다. ${retryAfter}초 후 다시 시도해주세요.`);
   }
 
   try {
     const distributedBlockSeconds = await getDistributedOAuthBlockSeconds();
     if (distributedBlockSeconds > 0) {
-      res.set('Retry-After', String(distributedBlockSeconds));
-      return res.status(429).send(`Discord 로그인 요청이 일시적으로 제한되었습니다. ${distributedBlockSeconds}초 후 다시 시도해주세요.`);
-    }
-
-    const globalGateSeconds = await tryAcquireGlobalOAuthGate();
-    if (globalGateSeconds > 0) {
-      res.set('Retry-After', String(globalGateSeconds));
-      return res.status(429).send(`다른 로그인 요청이 처리 중입니다. ${globalGateSeconds}초 후 다시 시도해주세요.`);
+      return sendOAuthRateLimit(res, req, 'persisted_discord_block', distributedBlockSeconds,
+        `Discord 로그인 요청이 일시적으로 제한되었습니다. ${distributedBlockSeconds}초 후 다시 시도해주세요.`);
     }
   } catch (error) {
     // DB 장애 시에는 기존 메모리 제한으로 계속 동작하되 원인을 남긴다.
@@ -147,15 +112,15 @@ router.get('/discord/callback', async (req, res, next) => {
   // callback URL을 새로고침해도 전역 제한 중에는 Discord에 재요청하지 않습니다.
   if (Date.now() < oauthBlockedUntil) {
     const retryAfter = Math.ceil((oauthBlockedUntil - Date.now()) / 1000);
-    res.set('Retry-After', String(retryAfter));
-    return res.status(429).send(`Discord OAuth가 일시적으로 차단되어 있습니다. ${retryAfter}초 후 다시 시도해주세요.`);
+    return sendOAuthRateLimit(res, req, 'local_discord_block_callback', retryAfter,
+      `Discord OAuth가 일시적으로 차단되어 있습니다. ${retryAfter}초 후 다시 시도해주세요.`);
   }
 
   try {
     const distributedBlockSeconds = await getDistributedOAuthBlockSeconds();
     if (distributedBlockSeconds > 0) {
-      res.set('Retry-After', String(distributedBlockSeconds));
-      return res.status(429).send(`Discord OAuth가 일시적으로 차단되어 있습니다. ${distributedBlockSeconds}초 후 다시 시도해주세요.`);
+      return sendOAuthRateLimit(res, req, 'persisted_discord_block_callback', distributedBlockSeconds,
+        `Discord OAuth가 일시적으로 차단되어 있습니다. ${distributedBlockSeconds}초 후 다시 시도해주세요.`);
     }
   } catch (error) {
     console.error('[oauth gate] failed to read persistent block state:', error);
@@ -163,8 +128,8 @@ router.get('/discord/callback', async (req, res, next) => {
 
   const callbackCooldownSeconds = isCallbackOnCooldown(req);
   if (callbackCooldownSeconds > 0) {
-    res.set('Retry-After', String(callbackCooldownSeconds));
-    return res.status(429).send(`로그인 callback이 중복 요청되었습니다. ${callbackCooldownSeconds}초 후 다시 시도해주세요.`);
+    return sendOAuthRateLimit(res, req, 'same_client_callback_cooldown', callbackCooldownSeconds,
+      `로그인 callback이 중복 요청되었습니다. ${callbackCooldownSeconds}초 후 다시 시도해주세요.`);
   }
 
   oauthCallbackCooldown.set(getClientKey(req), Date.now() + OAUTH_REQUEST_COOLDOWN_MS);
@@ -177,8 +142,8 @@ router.get('/discord/callback', async (req, res, next) => {
         void writeOAuthTimestamp(OAUTH_BLOCK_SETTING, oauthBlockedUntil).catch((blockError) => {
           console.error('[oauth gate] failed to persist Discord block state:', blockError);
         });
-        res.set('Retry-After', String(retryAfter));
-        return res.status(429).send(`Discord 로그인 요청이 일시적으로 제한되었습니다. ${retryAfter}초 후 다시 시도해주세요.`);
+        return sendOAuthRateLimit(res, req, 'discord_oauth_global_rate_limit', retryAfter,
+          `Discord 로그인 요청이 일시적으로 제한되었습니다. ${retryAfter}초 후 다시 시도해주세요.`);
       }
       return res.status(502).send('Discord OAuth temporarily unavailable');
     }
