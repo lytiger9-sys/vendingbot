@@ -7,7 +7,9 @@ const router = express.Router();
 let oauthBlockedUntil = 0;
 const oauthRequestCooldown = new Map();
 const oauthCallbackCooldown = new Map();
-const OAUTH_REQUEST_COOLDOWN_MS = 15_000;
+// 로그인 창을 취소한 사용자가 바로 다시 시도할 수 있도록 짧게 유지한다.
+// 같은 탭에서 연속 클릭하는 중복 요청만 막는 용도다.
+const OAUTH_REQUEST_COOLDOWN_MS = 3_000;
 const OAUTH_BLOCK_SETTING = 'OAUTH_GLOBAL_BLOCK_UNTIL';
 
 async function readOAuthTimestamp(key) {
