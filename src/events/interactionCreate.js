@@ -1,4 +1,4 @@
-﻿import { Events, MessageFlags } from 'discord.js';
+import { Events, MessageFlags } from 'discord.js';
 import { prisma } from '../index.js';
 import { handleButton, handleSelectMenu, handleModalSubmit } from './handlers/index.js';
 import { ensureUserExists } from '../utils/ensureUser.js';
@@ -12,12 +12,29 @@ import {
 } from '../utils/interactionResponse.js';
 
 const INTERACTION_HANDLER_TIMEOUT_MS = 12_000;
+const ALLOWED_GUILD_ID = '1531984505798131723';
 
 export default {
   name: Events.InteractionCreate,
   once: false,
   async execute(interaction, client) {
     try {
+      // 모든 슬래시 명령어는 지정된 서버에서만 실행되도록 제한합니다.
+      // DM이나 다른 서버에서 들어온 명령어는 DB 작업 및 명령어 실행 전에 차단합니다.
+      if (interaction.isChatInputCommand() && interaction.guildId !== ALLOWED_GUILD_ID) {
+        console.warn('[interaction] command rejected outside allowed guild', {
+          commandName: interaction.commandName,
+          guildId: interaction.guildId,
+          allowedGuildId: ALLOWED_GUILD_ID,
+        });
+
+        await interaction.reply({
+          content: '이 명령어는 지정된 서버에서만 사용할 수 있습니다.',
+          ephemeral: true,
+        });
+        return;
+      }
+
       const customId = interaction.customId ?? interaction.commandName;
       console.log(`[interaction] received: ${customId || 'unknown'}`);
 
